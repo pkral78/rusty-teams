@@ -178,6 +178,11 @@ impl BrowserHost {
     }
 
     fn publish_sign_in(&self, state: BrowserSignInState) {
+        // A first-run window can open without request_login_window. Keep late login
+        // requests from reopening it while the hidden browser reconnects.
+        if state == BrowserSignInState::Finishing {
+            self.set_login_launch(LoginLaunch::Shown);
+        }
         let _ = self.0.ui_events.send(BackendEvent::BrowserSignIn(state));
     }
 
@@ -672,17 +677,7 @@ impl BrowserHost {
                             }
                             continue;
                         }
-                        log::info!("Teams sign-in required: opening browser window");
-                        host.publish_sign_in(BrowserSignInState::Opening);
-                        match supervisor_browser.login_window().await {
-                            Ok(()) => host.publish_sign_in(BrowserSignInState::AwaitingSignIn),
-                            Err(error) => {
-                                log::error!("Failed to open login window: {error}");
-                                host.publish_sign_in(BrowserSignInState::Failed(
-                                    describe_browser_error(&error),
-                                ));
-                            }
-                        }
+                        host.request_login_window(false);
                     }
                     browser::BrowserEvent::Hung => {
                         log::warn!("Chrome renderer hung, watchdog restarting");
@@ -2077,6 +2072,39 @@ mod tests {
             assert_eq!(
                 config.mode_file,
                 std::path::PathBuf::from(format!("{profile}.mode"))
+            );
+        }
+    }
+
+    #[test]
+    fn finishing_a_browser_sign_in_blocks_a_late_automatic_prompt_until_online() {
+        let (events, mut updates) = mpsc::unbounded_channel();
+        let host = BrowserHost::with_typed_email(
+            Account::default(),
+            TeamsContext::Work,
+            events,
+            Vec::new(),
+            TypedEmail::new(None, TeamsContext::Work, false),
+        );
+        host.publish_sign_in(BrowserSignInState::AwaitingSignIn);
+        host.publish_sign_in(BrowserSignInState::Finishing);
+        let automatic = || login_launch_decision(host.login_launch(), false, false, false);
+        assert_eq!(automatic(), None);
+        assert_eq!(
+            login_launch_decision(host.login_launch(), false, false, true),
+            Some(LoginLaunch::Opening)
+        );
+        host.note_backend_event(&BackendEvent::Connection(
+            crate::backend::ConnectionState::Online,
+        ));
+        assert_eq!(automatic(), Some(LoginLaunch::Opening));
+        for expected in [
+            BrowserSignInState::AwaitingSignIn,
+            BrowserSignInState::Finishing,
+            BrowserSignInState::Idle,
+        ] {
+            assert!(
+                matches!(updates.try_recv(), Ok(BackendEvent::BrowserSignIn(state)) if state == expected)
             );
         }
     }
