@@ -218,11 +218,14 @@ impl BrowserHost {
             self.0
                 .login_launch
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
-                    (state == LoginLaunch::Reconnecting as u8
-                        || state == LoginLaunch::Deferred as u8)
-                        .then_some(LoginLaunch::Idle as u8)
+                    if state == LoginLaunch::Deferred as u8 {
+                        Some(LoginLaunch::Opening as u8)
+                    } else {
+                        (state == LoginLaunch::Reconnecting as u8)
+                            .then_some(LoginLaunch::Idle as u8)
+                    }
                 });
-        if previous.is_ok() {
+        if previous == Ok(LoginLaunch::Reconnecting as u8) {
             self.publish_sign_in(BrowserSignInState::Idle);
         }
         previous == Ok(LoginLaunch::Deferred as u8)
@@ -296,12 +299,20 @@ impl BrowserHost {
         if next == LoginLaunch::Deferred {
             return;
         }
-        self.publish_sign_in(BrowserSignInState::Opening);
+        self.launch_login_window(browser, force);
+    }
+
+    fn launch_login_window(&self, browser: browser::Browser, force: bool) {
         let host = self.clone();
         app_base::runtime::handle().spawn(async move {
             if host.0.context == TeamsContext::Work {
                 let _ = browser.close_app_tabs(browser::App::Personal).await;
             }
+            // Online can cancel an automatic request while the browser is being prepared.
+            if !force && host.login_launch() != LoginLaunch::Opening {
+                return;
+            }
+            host.publish_sign_in(BrowserSignInState::Opening);
             match open_login_window(&browser).await {
                 Ok(()) => {
                     host.set_login_launch(LoginLaunch::Shown);
@@ -466,7 +477,7 @@ impl BrowserHost {
                     .is_some()
                     && self.finish_reconnect()
                 {
-                    self.request_login_window(false);
+                    self.launch_login_window(browser.clone(), false);
                 }
                 tracker.reset();
                 follow.reset();
@@ -2161,8 +2172,12 @@ mod tests {
         assert_eq!(next, Some(LoginLaunch::Deferred));
         host.set_login_launch(next.unwrap());
         assert!(host.finish_reconnect());
-        assert_eq!(host.login_launch(), LoginLaunch::Idle);
+        assert_eq!(host.login_launch(), LoginLaunch::Opening);
         assert!(!host.finish_reconnect());
+        host.note_backend_event(&BackendEvent::Connection(
+            crate::backend::ConnectionState::Online,
+        ));
+        assert_eq!(host.login_launch(), LoginLaunch::Idle);
     }
 
     #[test]
