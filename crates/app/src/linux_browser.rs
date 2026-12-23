@@ -40,6 +40,8 @@ enum LoginLaunch {
     Idle = 0,
     Opening = 1,
     Shown = 2,
+    Reconnecting = 3,
+    Deferred = 4,
 }
 
 /// The managed sign-in browser of one session and the state of its login window. Clones share
@@ -178,6 +180,11 @@ impl BrowserHost {
     }
 
     fn publish_sign_in(&self, state: BrowserSignInState) {
+        // A first-run window can open without request_login_window. Keep late login
+        // requests from reopening it while the hidden browser reconnects.
+        if state == BrowserSignInState::Finishing {
+            self.set_login_launch(LoginLaunch::Reconnecting);
+        }
         let _ = self.0.ui_events.send(BackendEvent::BrowserSignIn(state));
     }
 
@@ -198,8 +205,30 @@ impl BrowserHost {
         match self.0.login_launch.load(Ordering::SeqCst) {
             value if value == LoginLaunch::Opening as u8 => LoginLaunch::Opening,
             value if value == LoginLaunch::Shown as u8 => LoginLaunch::Shown,
+            value if value == LoginLaunch::Reconnecting as u8 => LoginLaunch::Reconnecting,
+            value if value == LoginLaunch::Deferred as u8 => LoginLaunch::Deferred,
             _ => LoginLaunch::Idle,
         }
+    }
+
+    // The watchdog announces a login page only once. Replay that request if the
+    // session never went online, even if the backend did not ask a second time.
+    fn finish_reconnect(&self) -> bool {
+        let previous =
+            self.0
+                .login_launch
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                    if state == LoginLaunch::Deferred as u8 {
+                        Some(LoginLaunch::Opening as u8)
+                    } else {
+                        (state == LoginLaunch::Reconnecting as u8)
+                            .then_some(LoginLaunch::Idle as u8)
+                    }
+                });
+        if previous == Ok(LoginLaunch::Reconnecting as u8) {
+            self.publish_sign_in(BrowserSignInState::Idle);
+        }
+        previous == Ok(LoginLaunch::Deferred as u8)
     }
 
     pub fn note_backend_event(&self, event: &BackendEvent) {
@@ -267,12 +296,23 @@ impl BrowserHost {
         {
             return;
         }
-        self.publish_sign_in(BrowserSignInState::Opening);
+        if next == LoginLaunch::Deferred {
+            return;
+        }
+        self.launch_login_window(browser, force);
+    }
+
+    fn launch_login_window(&self, browser: browser::Browser, force: bool) {
         let host = self.clone();
         app_base::runtime::handle().spawn(async move {
             if host.0.context == TeamsContext::Work {
                 let _ = browser.close_app_tabs(browser::App::Personal).await;
             }
+            // Online can cancel an automatic request while the browser is being prepared.
+            if !force && host.login_launch() != LoginLaunch::Opening {
+                return;
+            }
+            host.publish_sign_in(BrowserSignInState::Opening);
             match open_login_window(&browser).await {
                 Ok(()) => {
                     host.set_login_launch(LoginLaunch::Shown);
@@ -420,6 +460,7 @@ impl BrowserHost {
         let mut tracker = HideAfterLogin::default();
         let mut follow = PersonalFollow::default();
         let mut shown_host = None;
+        let mut reconnect_deadline = None;
         loop {
             tokio::time::sleep(HIDE_POLL).await;
             if self.0.personal_follow_retry.swap(false, Ordering::SeqCst) {
@@ -431,6 +472,13 @@ impl BrowserHost {
                 continue;
             }
             if !browser.is_visible_managed() {
+                if reconnect_deadline
+                    .take_if(|until| tokio::time::Instant::now() >= *until)
+                    .is_some()
+                    && self.finish_reconnect()
+                {
+                    self.launch_login_window(browser.clone(), false);
+                }
                 tracker.reset();
                 follow.reset();
                 self.publish_sign_in_host(&mut shown_host, None);
@@ -518,6 +566,7 @@ impl BrowserHost {
                     HideHeadless::Teams => browser.headless().await,
                 };
                 if let Err(error) = hidden {
+                    self.set_login_launch(LoginLaunch::Idle);
                     log::error!("Failed to switch Chrome to headless: {error}");
                     self.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(
                         &error,
@@ -526,6 +575,7 @@ impl BrowserHost {
                     if let Some(realm) = guest {
                         self.set_guest_session_tenant(Some(realm));
                     }
+                    reconnect_deadline = Some(tokio::time::Instant::now() + STARTUP_WAIT);
                     park.touch();
                     headless_notify.notify_waiters();
                     self.trigger_live_retry();
@@ -672,17 +722,7 @@ impl BrowserHost {
                             }
                             continue;
                         }
-                        log::info!("Teams sign-in required: opening browser window");
-                        host.publish_sign_in(BrowserSignInState::Opening);
-                        match supervisor_browser.login_window().await {
-                            Ok(()) => host.publish_sign_in(BrowserSignInState::AwaitingSignIn),
-                            Err(error) => {
-                                log::error!("Failed to open login window: {error}");
-                                host.publish_sign_in(BrowserSignInState::Failed(
-                                    describe_browser_error(&error),
-                                ));
-                            }
-                        }
+                        host.request_login_window(false);
                     }
                     browser::BrowserEvent::Hung => {
                         log::warn!("Chrome renderer hung, watchdog restarting");
@@ -1281,7 +1321,7 @@ fn raise_browser_app(pid: Option<u32>) {
     }
 }
 
-/// `Some(Opening)` means start the visible window. `None` means leave it alone.
+/// Defer one automatic request while the hidden browser reconnects.
 fn login_launch_decision(
     current: LoginLaunch,
     visible: bool,
@@ -1293,8 +1333,9 @@ fn login_launch_decision(
     }
     match current {
         LoginLaunch::Opening => None,
-        LoginLaunch::Shown if !force => None,
-        LoginLaunch::Idle | LoginLaunch::Shown => Some(LoginLaunch::Opening),
+        LoginLaunch::Reconnecting if !force => Some(LoginLaunch::Deferred),
+        LoginLaunch::Shown | LoginLaunch::Deferred if !force => None,
+        _ => Some(LoginLaunch::Opening),
     }
 }
 
@@ -2079,6 +2120,64 @@ mod tests {
                 std::path::PathBuf::from(format!("{profile}.mode"))
             );
         }
+    }
+
+    #[test]
+    fn finishing_a_browser_sign_in_blocks_a_late_automatic_prompt_until_online() {
+        let (events, mut updates) = mpsc::unbounded_channel();
+        let host = BrowserHost::with_typed_email(
+            Account::default(),
+            TeamsContext::Work,
+            events,
+            Vec::new(),
+            TypedEmail::new(None, TeamsContext::Work, false),
+        );
+        host.publish_sign_in(BrowserSignInState::AwaitingSignIn);
+        host.publish_sign_in(BrowserSignInState::Finishing);
+        let automatic = || login_launch_decision(host.login_launch(), false, false, false);
+        host.set_login_launch(automatic().expect("defer the late prompt"));
+        assert_eq!(automatic(), None);
+        assert_eq!(
+            login_launch_decision(host.login_launch(), false, false, true),
+            Some(LoginLaunch::Opening)
+        );
+        host.note_backend_event(&BackendEvent::Connection(
+            crate::backend::ConnectionState::Online,
+        ));
+        assert!(!host.finish_reconnect());
+        assert_eq!(automatic(), Some(LoginLaunch::Opening));
+        for expected in [
+            BrowserSignInState::AwaitingSignIn,
+            BrowserSignInState::Finishing,
+            BrowserSignInState::Idle,
+        ] {
+            assert!(
+                matches!(updates.try_recv(), Ok(BackendEvent::BrowserSignIn(state)) if state == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn a_login_still_required_after_reconnect_gets_one_retry() {
+        let (events, _updates) = mpsc::unbounded_channel();
+        let host = BrowserHost::with_typed_email(
+            Account::default(),
+            TeamsContext::Work,
+            events,
+            Vec::new(),
+            TypedEmail::new(None, TeamsContext::Work, false),
+        );
+        host.publish_sign_in(BrowserSignInState::Finishing);
+        let next = login_launch_decision(host.login_launch(), false, false, false);
+        assert_eq!(next, Some(LoginLaunch::Deferred));
+        host.set_login_launch(next.unwrap());
+        assert!(host.finish_reconnect());
+        assert_eq!(host.login_launch(), LoginLaunch::Opening);
+        assert!(!host.finish_reconnect());
+        host.note_backend_event(&BackendEvent::Connection(
+            crate::backend::ConnectionState::Online,
+        ));
+        assert_eq!(host.login_launch(), LoginLaunch::Idle);
     }
 
     #[test]
