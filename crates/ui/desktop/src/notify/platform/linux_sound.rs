@@ -292,6 +292,12 @@ fn is_call_output(id: &str, name: &str, key: &str) -> bool {
     device_matches_key(id, name, key)
 }
 
+#[cfg(target_os = "macos")]
+fn open_sink() -> Result<rodio::MixerDeviceSink, String> {
+    let device = call_tone_device().ok_or("cannot open audio output: no output device")?;
+    open_device_sink(device)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn open_sink() -> Result<rodio::MixerDeviceSink, String> {
     if let Some(key) = selected_output_key().as_ref() {
