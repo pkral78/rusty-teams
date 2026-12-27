@@ -815,7 +815,9 @@ impl<R: Remote> SyncEngine<R> {
         let last = self.store.meta_time(META_TEAM_LAYOUT_AT)?;
         let fresh =
             last.is_some_and(|last| Utc::now() - last < self.config.team_layout_refresh_interval);
-        if !force && fresh {
+        // The layout survives a restart, but its service tokens do not. Make the first
+        // read while the sign-in browser is still awake, then use the usual interval.
+        if !force && fresh && self.layout_loaded.load(Ordering::Relaxed) {
             return Ok(());
         }
         // A forced refresh (after a new channel) reads again when its answer was dropped, once
@@ -855,6 +857,7 @@ impl<R: Remote> SyncEngine<R> {
         }
         self.store.replace_team_layout(&layout)?;
         self.store.set_meta_time(META_TEAM_LAYOUT_AT, Utc::now())?;
+        self.layout_loaded.store(true, Ordering::Relaxed);
         if self.store.sidebar()?.teams != before {
             let _ = self.events.send(CoreEvent::SidebarChanged);
         }

@@ -131,6 +131,7 @@ pub struct SyncEngine<R: Remote = Graph> {
     pub(crate) folder_writes: UserWrites,
     /// Channel and team hides and channel notification changes, for the team layout read.
     pub(crate) layout_writes: UserWrites,
+    pub(crate) layout_loaded: AtomicBool,
     /// Skin tone and default reaction writes, for the chat list settings read.
     pub(crate) settings_writes: UserWrites,
     /// Makes a refresh's check and its cache store one step against a write's own store.
@@ -211,6 +212,7 @@ impl<R: Remote> SyncEngine<R> {
             folder_source: None,
             folder_writes: UserWrites::default(),
             layout_writes: UserWrites::default(),
+            layout_loaded: AtomicBool::new(false),
             settings_writes: UserWrites::default(),
             folder_write_lock: tokio::sync::Mutex::new(()),
             folder_toggles: std::sync::Mutex::default(),

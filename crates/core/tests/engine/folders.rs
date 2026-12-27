@@ -963,6 +963,32 @@ async fn collapse_and_section_settings_go_through_the_source() {
     );
 }
 #[tokio::test]
+async fn a_new_session_loads_the_layout_once_even_with_a_recent_disk_cache() {
+    let fake = Arc::new(Fake::default());
+    let source = FakeFolders::new();
+    let engine = engine_with(&fake, SyncConfig::default()).with_folder_source(source.clone());
+    let previous = chrono::Utc::now() - chrono::Duration::minutes(1);
+    engine
+        .store()
+        .set_meta_time("team_layout_refreshed_at", previous)
+        .unwrap();
+    engine.refresh_folders().await.unwrap();
+    let refreshed = engine
+        .store()
+        .meta_time("team_layout_refreshed_at")
+        .unwrap()
+        .unwrap();
+    assert!(refreshed > previous);
+
+    // A second refresh in this session must still respect the layout interval.
+    let (release, held) = tokio::sync::oneshot::channel();
+    drop(release);
+    *source.slow_layout.lock().unwrap() = Some(held);
+    engine.refresh_folders().await.unwrap();
+    assert!(source.slow_layout.lock().unwrap().is_some());
+}
+
+#[tokio::test]
 async fn a_failing_folder_list_still_stores_the_team_layout_and_tabs() {
     let fake = Arc::new(Fake::default());
     let mut source = FakeFolders::new();

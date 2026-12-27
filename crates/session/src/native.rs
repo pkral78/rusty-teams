@@ -767,7 +767,9 @@ fn trace_token(line: &str) {
     }
 }
 
-const TEAMS_BEARER_PATHS: [&str; 2] = ["/api/", "/registrar/"];
+// Regional presence requests use the same bearer as the direct presence host.
+// Sending them through a page wakes the managed browser even with a cached token.
+const TEAMS_BEARER_PATHS: [&str; 3] = ["/api/", "/registrar/", "/ups/"];
 
 /// Both rustls providers end up compiled in through dependencies, and then rustls refuses to pick one on its own.
 pub fn ensure_crypto_provider() {
@@ -1327,6 +1329,21 @@ mod tests {
             "https://teams.cloud.microsoft/api/x",
             "https://evil.example/api/x"
         ));
+    }
+
+    #[test]
+    fn presence_proxy_reads_and_subscriptions_can_use_native_http() {
+        for path in [
+            "emea/v1/presence/getpresence/",
+            "noam/v1/pubsub/subscriptions/endpoint",
+            "gcc/v1/me/reportmyactivity/",
+        ] {
+            let url = format!("https://teams.cloud.microsoft/ups/{path}");
+            assert!(eligible(&Request::with_body(Method::Post, url, json!([]))));
+        }
+        assert!(!eligible(&Request::get(
+            "https://teams.cloud.microsoft/ups-other/"
+        )));
     }
 
     #[test]
