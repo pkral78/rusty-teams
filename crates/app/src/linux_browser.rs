@@ -773,7 +773,9 @@ impl BrowserHost {
             let on_guest_tenant = move || host.guest_session_tenant().is_some();
             linux_park::spawn(park.clone(), browser.clone(), endpoint, on_guest_tenant);
         }
-        if !personal {
+        // On macOS, relaunching headless Chrome can flash its Dock icon and steal
+        // focus. Keep the parked browser available for background token lookups.
+        if !personal && !cfg!(target_os = "macos") {
             let host = self.clone();
             let on_guest_tenant = move || host.guest_session_tenant().is_some();
             linux_park::spawn_sleep(park.clone(), browser.clone(), personal, on_guest_tenant);
